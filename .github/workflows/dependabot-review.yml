@@ -80,7 +80,7 @@ jobs:
         run: |
           if [ -z "$TOKEN" ]; then
             # Runs triggered by Dependabot read Dependabot secrets; runs triggered by anyone else read Actions secrets.
-            if [ "$GITHUB_ACTOR" = "dependabot[bot]" ]; then kind=a Dependabot; else kind=an Actions; fi
+            if [ "$GITHUB_ACTOR" = "dependabot[bot]" ]; then kind="a Dependabot"; else kind="an Actions"; fi
             echo "::warning::CLAUDE_CODE_OAUTH_TOKEN is not set as $kind secret (this run was triggered by $GITHUB_ACTOR) — review skipped, nothing will be merged."
             echo "present=false" >> "$GITHUB_OUTPUT"
           else

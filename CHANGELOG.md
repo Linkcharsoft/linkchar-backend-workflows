@@ -2,6 +2,10 @@
 
 Releases follow semver from the caller's point of view: a **major** is anything a project's `ci.yml` must adapt to.
 
+## 1.2.1
+
+- `dependabot-review.yml`: without `CLAUDE_CODE_OAUTH_TOKEN`, "Check the review token" now warns and skips the review as intended. Two unquoted values made bash run `Dependabot` (or `Actions`) as a command, so the step failed with exit code 127. Callers that pass the token are unaffected.
+
 ## 1.2.0
 
 - `dependabot-review.yml`: when the review clears a PR whose update type is not auto-merged (a major, or an unknown type), the Merge job now comments "Not auto-merged: …" instead of only logging it, so whoever follows the PR (a person or a panel) knows it is waiting to be tested.
