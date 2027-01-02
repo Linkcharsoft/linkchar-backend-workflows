@@ -2,6 +2,13 @@
 
 Releases follow semver from the caller's point of view: a **major** is anything a project's `ci.yml` must adapt to.
 
+## 1.3.0
+
+- `dependabot-review.yml`: a minor of framework, payments or login (new input `hand-merge-deps`) is no longer merged; it gets a "Not auto-merged: …" comment. Patches of those packages still merge.
+- `dependabot-review.yml`: a PR whose fix commits change more than lockfiles, tests and lint or format config is no longer merged.
+- `dependabot-review.yml`: the merge waits for the workflows running on the base branch, 15 minutes at most, and is left for a person if they have not finished.
+- New moving tag `v1`: callers use it instead of an exact version, so a compatible release needs no change in the projects.
+
 ## 1.2.1
 
 - `dependabot-review.yml`: without `CLAUDE_CODE_OAUTH_TOKEN`, "Check the review token" now warns and skips the review as intended. Two unquoted values made bash run `Dependabot` (or `Actions`) as a command, so the step failed with exit code 127. Callers that pass the token are unaffected.

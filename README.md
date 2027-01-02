@@ -2,7 +2,7 @@
 
 Shared, versioned GitHub Actions workflows for Linkchar's **backend** projects (Django + uv, the ones started from `django-base-project`).
 
-**Backend only, on purpose.** Tags version the whole repository, so a release here becomes a Dependabot bump PR — review, auto-merge and, where `deploy-workflow` is set, a production redeploy — in every project that calls it. Frontend workflows live in [`linkchar-frontend-workflows`](https://github.com/Linkcharsoft/linkchar-frontend-workflows), which follows the same pattern; keeping them apart means a release of one never opens PRs in the other's projects.
+**Backend only, on purpose.** Tags version the whole repository and projects call the major tag (`v1`), so moving it delivers a release to every project at once. Frontend workflows live in [`linkchar-frontend-workflows`](https://github.com/Linkcharsoft/linkchar-frontend-workflows), which follows the same pattern; keeping them apart means a release of one never reaches the other's projects.
 
 Each project calls these workflows from its `ci.yml`, pinned to a release tag. Dependabot bumps that tag like any other action, so improving a workflow here means one release, and every project receives it as a reviewed PR. There is no shared CI workflow: each backend keeps its own Lint and Tests jobs, because they depend on the project's services and settings.
 
@@ -46,7 +46,7 @@ jobs:
     needs: [lint, test]
     # Dependabot's PRs, whoever pushed last: the called workflow decides which pushers it trusts.
     if: ${{ !cancelled() && github.event.pull_request.user.login == 'dependabot[bot]' }}
-    uses: Linkcharsoft/linkchar-backend-workflows/.github/workflows/dependabot-review.yml@v1.2.1
+    uses: Linkcharsoft/linkchar-backend-workflows/.github/workflows/dependabot-review.yml@v1
     permissions:
       actions: write # dispatches deploy-workflow; `read` is enough when deploy-workflow is not set
       contents: write
@@ -77,6 +77,7 @@ Plus `.github/dependabot.yml`, which GitHub reads only from the project itself a
 | `model` | `claude-sonnet-5-5` | Model used for the review. |
 | `max-turns` | `40` | Caps the agent's turns on large grouped PRs. |
 | `trusted-actors` | `inferencia-runner[bot]` | Comma-separated logins, besides Dependabot, allowed to push fix commits to a Dependabot PR and still get it reviewed and merged. See [below](#fix-commits-from-a-trusted-actor). |
+| `hand-merge-deps` | framework, payments and login packages | Comma-separated dependencies (exact, or `@scope/*`) whose minors are left for a person. See [Merge policy](#merge-policy). |
 | `deploy-workflow` | empty | File name of the project's workflow that deploys the base branch (e.g. `ci.yml`, `aws-main.yml`). After a merge it is dispatched on the base branch. Empty dispatches nothing. See [below](#deploying-after-the-merge). |
 
 ### Merge policy
@@ -88,6 +89,16 @@ A Dependabot PR is merged only when **all** of these hold:
 3. The highest update in the PR is a patch or minor — the highest of `dependabot/fetch-metadata` and of the `update-type` lines in every Dependabot commit message, never the agent's word. Majors are reviewed and commented, never merged — the Merge job comments `Not auto-merged: …` on them; an update type that cannot be determined never merges either.
 4. Every commit in the PR is Dependabot's (with a verified signature) or a trusted actor's, the run was triggered by one of them, and the head is still the reviewed commit (`--match-head-commit`).
 5. `automerge` is `minor`.
+
+**Left for a person**, even with everything above in order. The Merge job comments `Not auto-merged: …` and the panel sends the PR to its runner, which tests it:
+
+- A **minor of framework, payments or login** (`hand-merge-deps`), alone or inside a group. Their patches merge.
+- **Fix commits that change more than lockfiles, tests and lint or format config**, decided by path. A removed or skipped test counts as more.
+- Updates whose metadata cannot be read, and PRs that still find a workflow running on the base branch (a deploy) after 15 minutes.
+
+The runner applies the same rule to majors. The list lives in three places that change together: `HAND_MERGE_KINDS` in `general-use-infra`'s `runner/runner.py` and the default of `hand-merge-deps` in the two workflow repositories. To keep those minors from holding the rest of a monthly group back, give them their own group in `dependabot.yml`, **before** the minor/patch one: `framework-login-payments`, with `update-types: ["minor"]` and the names as `patterns`. Patches then fall through to the next group, as long as that one declares no `patterns`.
+
+Tests: `docker build -q -t merge-rule tests && docker run --rm -v "$PWD:/repo:ro" merge-rule`.
 
 The squash commit is titled with the PR title (which carries the prefix set in the project's `dependabot.yml`) plus `(#N)`.
 
@@ -125,7 +136,8 @@ A PR the review does not clear stays open for a human — or for a bot that fixe
 1. Change the workflow on a branch. To try it before releasing, point a project's `ci.yml` at the branch (`@my-branch`) in a throwaway PR — `django-base-project` is the natural test bed.
 2. Add an entry to [`CHANGELOG.md`](CHANGELOG.md): the review of each project's bump PR reads it to explain what changed.
 3. Merge, then tag `vX.Y.Z` and publish a GitHub release with the same notes.
-   - **patch / minor**: compatible — projects auto-merge the bump.
+   Then move the major tag, which is what projects call: `git tag -f v1 vX.Y.Z && git push -f origin v1`. They all get the release at once, with no PR and no redeploy; to go back, move it to the previous version.
+   - **patch / minor**: compatible — projects get it when the major tag moves.
    - **major**: anything a caller must adapt to (a renamed or required input, a renamed job, a new required secret or permission). Projects get it as a PR that waits for a human.
 
 Never move or reuse a tag: projects pin exact tags so that every change reaches them as a reviewable PR.

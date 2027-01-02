@@ -14,7 +14,9 @@ on:
         type: string
         required: true
       automerge:
-        description: '"minor" merges patch/minor bumps that pass review and CI. Any other value only reviews.'
+        description: >-
+          "minor" merges patch/minor bumps that pass review and CI, except what is left for a person (see
+          `hand-merge-deps` and the README). Any other value only reviews.
         type: string
         default: minor
       model:
@@ -38,6 +40,18 @@ on:
           workflows. It needs a workflow_dispatch trigger, and the calling job must grant `actions: write`.
         type: string
         default: ''
+      hand-merge-deps:
+        description: >-
+          Comma-separated dependencies (framework, payments, login) whose minor updates are left for a person; their
+          patches still merge. Exact names, or "@scope/*". Same list as HAND_MERGE_KINDS in general-use-infra's
+          runner/runner.py: change them together.
+        type: string
+        default: >-
+          django, next, react, react-dom, python, node, mercadopago, @mercadopago/*, stripe, @stripe/*,
+          dj-stripe, @paypal/*, dj-rest-auth, django-allauth, djangorestframework-simplejwt, pyjwt,
+          python-jose, authlib, oauthlib, cryptography, bcrypt, argon2-cffi, jose, jsonwebtoken, bcryptjs,
+          iron-session, next-auth, @auth/*, better-auth, @better-auth/*, @supabase/*,
+          expo-apple-authentication, expo-auth-session, expo-secure-store, @react-native-google-signin/*
     secrets:
       CLAUDE_CODE_OAUTH_TOKEN:
         description: >-
@@ -72,6 +86,8 @@ jobs:
       verdict: ${{ steps.comment.outputs.verdict }}
       update-type: ${{ steps.commits.outputs.update-type }}
       foreign-commits: ${{ steps.commits.outputs.foreign }}
+      hand-merge: ${{ steps.commits.outputs.hand-merge }}
+      fix-files: ${{ steps.commits.outputs.fix-files }}
     steps:
       - name: Check the review token
         id: token
@@ -128,6 +144,8 @@ jobs:
       # a trusted actor, or anyone else ("foreign", which blocks the merge). The update type is the highest of
       # fetch-metadata's and of the `updated-dependencies:` block in every Dependabot commit message, so it still
       # holds when fetch-metadata gives up; when neither yields one it stays empty, and empty never merges.
+      # It also finds what a person must merge: `hand-merge-deps` with more than a patch, and fix commits that
+      # touch anything but lockfiles, tests and lint or format config (by path; a removed or skipped test counts).
       - name: Inspect the commits
         id: commits
         if: steps.token.outputs.present == 'true'
@@ -135,6 +153,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           TRUSTED: ${{ inputs.trusted-actors }}
+          HAND_MERGE_DEPS: ${{ inputs.hand-merge-deps }}
           METADATA_UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
           METADATA_DEPENDENCIES: ${{ steps.metadata.outputs.dependency-names }}
         run: |
@@ -155,7 +174,10 @@ jobs:
                                elif .login != "" and (.login as $l | any($trusted[]; . == $l)) then "trusted"
                                else "foreign" end)
                       | .level = ([.block | scan("update-type: (version-update:semver-[a-z]+)") | .[0] | level] | max // 0)
-                      | .names = [.block | scan("dependency-name: (\\S+)") | .[0] | gsub("\""; "")])' \
+                      | .deps = [.block | split("dependency-name: ")[1:][]
+                                 | {name: (capture("^(?<n>\\S+)").n | gsub("[\"\u0027]"; "")),
+                                    size: ((capture("update-type: version-update:semver-(?<s>[a-z]+)") // {}).s // "unknown")}]
+                      | .names = [.deps[].name])' \
             > "$RUNNER_TEMP/commits.json"
 
           dependabot=$(jq '[.[] | select(.kind == "dependabot")]' "$RUNNER_TEMP/commits.json")
@@ -174,6 +196,16 @@ jobs:
             3) update_type=version-update:semver-major ;;
             *) update_type="" ;;
           esac
+          # A Dependabot commit that names no dependency: there is no telling what it updates.
+          if jq -e 'any(.[]; .names == [])' <<<"$dependabot" > /dev/null; then update_type=""; fi
+
+          hand_merge=$(jq -r --arg list "$HAND_MERGE_DEPS" '
+            def plain: ascii_downcase | gsub("_"; "-");
+            ($list | split(",") | map(gsub("\\s"; "") | plain) | map(select(. != ""))) as $entries
+            | [.[].deps[] | select(.size != "patch")
+               | select((.name | plain) as $n
+                        | any($entries[]; if endswith("*") then .[:-1] as $scope | $n | startswith($scope) else . == $n end))
+               | "\(.name) (\(.size))"] | unique | join(", ")' <<<"$dependabot")
 
           dependencies=$METADATA_DEPENDENCIES
           if [ -z "$dependencies" ]; then
@@ -189,14 +221,31 @@ jobs:
           else
             fix_commits=none
           fi
+          lockfiles='(^|/)(pnpm-lock\.yaml|uv\.lock|package-lock\.json|yarn\.lock|poetry\.lock)$'
+          tests='(^|/)(tests?|__tests__|cypress|e2e)/|(^|/)(test_[^/]*|[^/]*_test|tests|conftest)\.py$|\.(test|spec|cy)\.[cm]?[jt]sx?$|(^|/)(pytest\.ini|\.coveragerc)$|(^|/)(cypress|vitest|jest|playwright)\.config\.[cm]?[jt]s$'
+          lint='(^|/)(eslint\.config\.[cm]?[jt]s|\.eslintrc[^/]*|\.eslintignore|\.?ruff\.toml|\.prettierrc[^/]*|prettier\.config\.[cm]?[jt]s|\.prettierignore|\.editorconfig|\.stylelintrc[^/]*|\.pre-commit-config\.yaml)$'
+          skipped='^\+.*(\bskip|\bxfail|\b(xit|xdescribe|xtest)[[:space:]]*\(|\.only\b)'
+          fix_files=""
+          for sha in "${fix_shas[@]}"; do
+            while IFS=$'\t' read -r status path; do
+              [ -n "$path" ] || continue
+              if [[ "$path" =~ $lockfiles || "$path" =~ $lint ]]; then continue; fi
+              if [[ "$path" =~ $tests && "$status" != D ]] \
+                && ! git diff-tree -p -U0 --no-commit-id -r "$sha" -- "$path" | grep -iE "$skipped" > /dev/null; then continue; fi
+              fix_files+="${fix_files:+, }$path"
+            done < <(git diff-tree --no-commit-id --name-status --no-renames -r "$sha")
+          done
 
           echo "Update type: ${update_type:-unknown} (fetch-metadata: ${METADATA_UPDATE_TYPE:-none})"
           echo "Fix commits by trusted actors: ${#fix_shas[@]}"
           echo "Commits by anyone else: ${foreign:-none}"
+          echo "Left for a person: ${hand_merge:-none}; fixes beyond tests and lint: ${fix_files:-none}"
           {
             echo "update-type=$update_type"
             echo "dependencies=$dependencies"
             echo "foreign=$foreign"
+            echo "hand-merge=$hand_merge"
+            echo "fix-files=$fix_files"
             echo "fix-commits<<EOF_FIX_COMMITS"
             echo "$fix_commits"
             echo "EOF_FIX_COMMITS"
@@ -299,7 +348,7 @@ jobs:
     needs: review
     if: needs.review.outputs.verdict == 'ok' && inputs.automerge == 'minor'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 25   # it may wait for a deploy
     # Inherits the calling job's permissions (see the note above `jobs`): contents and pull-requests write to
     # merge and comment, plus actions write when `deploy-workflow` is set.
     steps:
@@ -313,6 +362,10 @@ jobs:
           UPDATE_TYPE: ${{ needs.review.outputs.update-type }}
           FOREIGN: ${{ needs.review.outputs.foreign-commits }}
           CI_RESULT: ${{ inputs.ci-result }}
+          HAND_MERGE: ${{ needs.review.outputs.hand-merge }}
+          FIX_FILES: ${{ needs.review.outputs.fix-files }}
+          BASE_REF: ${{ github.base_ref }}
+          POLL_S: 30
         run: |
           set -euo pipefail
           comment() { gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body "$1"; }
@@ -337,6 +390,30 @@ jobs:
               exit 0
               ;;
           esac
+
+          # Every "Not auto-merged" below sends the PR to the panel's runner, like the one above.
+          if [ -n "$HAND_MERGE" ]; then
+            comment "Not auto-merged: $HAND_MERGE is framework, payments or login, and only its patches merge on their own."
+            exit 0
+          fi
+          if [ -n "$FIX_FILES" ]; then
+            comment "Not auto-merged: the fix commits change more than tests and lint ($FIX_FILES), so a person has to merge it."
+            exit 0
+          fi
+
+          # Never merge on top of a deploy: wait for the workflows running on the base branch, 15 minutes at most.
+          for _ in $(seq 1 30); do
+            running=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?branch=$BASE_REF&per_page=30" \
+              --jq '[.workflow_runs[] | select(.status != "completed") | .name] | unique | join(", ")') \
+              || running="unknown, the runs could not be read"
+            [ -n "$running" ] || break
+            echo "Running on $BASE_REF: $running"
+            sleep "$POLL_S"
+          done
+          if [ -n "$running" ]; then
+            comment "Not auto-merged: a workflow is still running on \`$BASE_REF\` ($running)."
+            exit 0
+          fi
 
           # The PR title already carries the prefix set in the project's dependabot.yml.
           subject="$TITLE (#$PR)"
